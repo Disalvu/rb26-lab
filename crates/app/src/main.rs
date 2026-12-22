@@ -1,24 +1,31 @@
 mod audio;
+mod engine_model;
+mod mesh;
+mod pad;
+mod scene;
 mod simulation;
 
 use std::time::Instant;
 
 use eframe::egui;
-use eframe::egui_wgpu::{self, wgpu};
-use sim_core::engine::REV_LIMIT_RPM;
+use engine_model::{Animation, EngineModel};
+use pad::{button, Feel, Pad, PadStatus};
+use scene::{Camera, CutAxis, SceneFrame, ViewMode};
+use sim_core::engine::{EngineState, REV_LIMIT_RPM};
 use sim_core::graph::{build_rb26_skeleton, Graph};
-use sim_core::mechanics::{piston_position_m, variable_inertia, CRANK_RADIUS_M, ROD_LENGTH_M};
+use sim_core::mechanics::{piston_position_m, ClutchState, variable_inertia, CRANK_RADIUS_M, ROD_LENGTH_M};
 use sim_core::{DriverInput, Gear, SYNC_DT_SECONDS};
 use simulation::{Controls, Simulation};
-use wgpu::util::DeviceExt as _;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
-            .with_title("RB26 Lab — E7"),
+            .with_title("RB26 Lab — motor 3D"),
         renderer: eframe::Renderer::Wgpu,
+        depth_buffer: scene::DEPTH_BITS,
+        multisampling: scene::MSAA_SAMPLES,
         ..Default::default()
     };
 
@@ -36,73 +43,275 @@ struct Rb26LabApp {
     input: DriverInput,
     time_scale: f64,
     paused: bool,
+    model: EngineModel,
+    animation: Animation,
+    camera: Camera,
+    view_mode: ViewMode,
+    cut_axis: CutAxis,
+    cut_position: f32,
+    show_pv: bool,
+    pad: Pad,
+    pad_status: PadStatus,
+    adaptive_triggers: bool,
+    /// Pedal físico do controle, somado ao do teclado (vale o maior).
+    pad_input: (f64, f64),
+    last_tick: u64,
     last_frame: Instant,
     frame_ms_ema: f64,
 }
 
 impl Rb26LabApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let model = EngineModel::new();
         if let Some(render_state) = &cc.wgpu_render_state {
-            let resources = TriangleResources::new(
-                &render_state.device,
-                render_state.target_format,
-            );
-            render_state
-                .renderer
-                .write()
-                .callback_resources
-                .insert(resources);
+            scene::install(render_state, &model);
         }
 
         Self {
             simulation: Simulation::start(),
             sound_enabled: true,
             graph: build_rb26_skeleton(),
-            input: DriverInput::default(),
+            input: DriverInput { clutch: 0.0, ..DriverInput::default() },
             time_scale: 1.0,
             paused: false,
+            model,
+            animation: Animation::default(),
+            camera: Camera::default(),
+            view_mode: ViewMode::Closed,
+            cut_axis: CutAxis::Along,
+            cut_position: 0.0,
+            show_pv: false,
+            pad: Pad::start(),
+            pad_status: PadStatus::default(),
+            adaptive_triggers: true,
+            pad_input: (0.0, 0.0),
+            last_tick: 0,
             last_frame: Instant::now(),
             frame_ms_ema: 16.7,
         }
     }
 
     fn read_keyboard(&mut self, ctx: &egui::Context, frame_dt: f64) {
-        let (throttle_up, throttle_down, clutch_held, gear_up, gear_down, neutral, pause) =
-            ctx.input(|input| {
-                (
-                    input.key_down(egui::Key::W) || input.key_down(egui::Key::ArrowUp),
-                    input.key_down(egui::Key::S) || input.key_down(egui::Key::ArrowDown),
-                    input.key_down(egui::Key::C),
-                    input.key_pressed(egui::Key::E),
-                    input.key_pressed(egui::Key::Q),
-                    input.key_pressed(egui::Key::N),
-                    input.key_pressed(egui::Key::Space),
-                )
-            });
-
-        let pedal_rate = 2.5 * frame_dt;
-        if throttle_up {
-            self.input.throttle += pedal_rate;
+        use egui::Key;
+        // Campos de texto dos controles deslizantes não dirigem o motor.
+        if ctx.wants_keyboard_input() {
+            return;
         }
-        if throttle_down {
-            self.input.throttle -= pedal_rate;
-        }
-        self.input.throttle = self.input.throttle.clamp(0.0, 1.0);
-        self.input.clutch = if clutch_held { 1.0 } else { 0.0 };
+        ctx.input(|i| {
+            let pedal_rate = 2.5 * frame_dt;
+            if i.key_down(Key::W) || i.key_down(Key::ArrowUp) {
+                self.input.throttle += pedal_rate;
+            }
+            if i.key_down(Key::S) || i.key_down(Key::ArrowDown) {
+                self.input.throttle -= pedal_rate;
+            }
+            self.input.throttle = self.input.throttle.clamp(0.0, 1.0);
+            // Só nas bordas, para não brigar com o controle deslizante.
+            if i.key_pressed(Key::C) {
+                self.input.clutch = 1.0;
+            }
+            if i.key_released(Key::C) {
+                self.input.clutch = 0.0;
+            }
+            if i.key_pressed(Key::E) {
+                self.input.gear = self.input.gear.up();
+            }
+            if i.key_pressed(Key::Q) {
+                self.input.gear = self.input.gear.down();
+            }
+            if i.key_pressed(Key::N) {
+                self.input.gear = Gear::Neutral;
+            }
+            if i.key_pressed(Key::I) {
+                self.input.ignition_on = !self.input.ignition_on;
+            }
+            if i.key_pressed(Key::V) {
+                self.view_mode = self.view_mode.next();
+            }
+            if i.key_pressed(Key::X) {
+                self.toggle_cut_axis();
+            }
+            if i.key_pressed(Key::R) {
+                self.camera = Camera::default();
+            }
+            if i.key_pressed(Key::Space) {
+                self.paused = !self.paused;
+            }
+        });
+    }
 
-        if gear_up {
+    fn read_pad(&mut self, state: &EngineState, frame_dt: f64) {
+        let (status, pressed) = self.pad.exchange(Feel {
+            enabled: self.adaptive_triggers,
+            rev_cut: state.rev_cut && !self.paused,
+            engine_running: state.bench.rpm() > 500.0,
+            boost_bar: state.turbos[0].boost_gauge_bar() as f32,
+            clutch_slipping: state.bench.clutch_state == ClutchState::Slipping,
+        });
+        let reading = status.reading;
+        self.pad_status = status;
+        self.pad_input = (f64::from(reading.throttle), f64::from(reading.clutch));
+        let dt = frame_dt as f32;
+        self.camera.orbit(reading.look[0] * 2.4 * dt, reading.look[1] * 1.8 * dt);
+        if reading.buttons & button::ZOOM_IN != 0 {
+            self.camera.zoom(1.0 - dt);
+        }
+        if reading.buttons & button::ZOOM_OUT != 0 {
+            self.camera.zoom(1.0 + dt);
+        }
+        if pressed & button::GEAR_UP != 0 {
             self.input.gear = self.input.gear.up();
         }
-        if gear_down {
+        if pressed & button::GEAR_DOWN != 0 {
             self.input.gear = self.input.gear.down();
         }
-        if neutral {
+        if pressed & button::NEUTRAL != 0 {
             self.input.gear = Gear::Neutral;
         }
-        if pause {
+        if pressed & button::VIEW != 0 {
+            self.view_mode = self.view_mode.next();
+        }
+        if pressed & button::IGNITION != 0 {
+            self.input.ignition_on = !self.input.ignition_on;
+        }
+        if pressed & button::PAUSE != 0 {
             self.paused = !self.paused;
         }
     }
+
+    fn toggle_cut_axis(&mut self) {
+        (self.cut_axis, self.cut_position) = match self.cut_axis {
+            // Centro do cilindro 3: válvulas e dutos à vista.
+            CutAxis::Along => (CutAxis::Across, 0.066),
+            CutAxis::Across => (CutAxis::Along, 0.0),
+        };
+    }
+
+    /// Ângulos que a física não integra (turbos, eixo de saída, correia).
+    fn animate(&mut self, state: &EngineState) {
+        let dt = state.tick.wrapping_sub(self.last_tick) as f64 * SYNC_DT_SECONDS;
+        self.last_tick = state.tick;
+        let turn = |angle: f32, rad_s: f64| {
+            (f64::from(angle) + rad_s * dt).rem_euclid(std::f64::consts::TAU) as f32
+        };
+        for (angle, turbo) in self.animation.rotor_angle.iter_mut().zip(&state.turbos) {
+            *angle = turn(*angle, turbo.shaft_rpm * std::f64::consts::TAU / 60.0);
+        }
+        let output = match state.bench.clutch_state {
+            ClutchState::Locked => state.bench.omega_rad_s,
+            _ => self.input.gear.total_ratio().unwrap_or(0.0) * state.bench.load_omega_rad_s,
+        };
+        self.animation.output_angle = turn(self.animation.output_angle, output);
+        // Passo de 8 mm entre dentes; raio da engrenagem do virabrequim.
+        self.animation.belt = ((f64::from(self.animation.belt)
+            - state.bench.omega_rad_s * 0.0245 * dt)
+            .rem_euclid(0.008)) as f32;
+        // O ferro esquenta devagar: só puxada sob carga deixa em brasa.
+        let power_w = state.mean_gas_torque_nm * state.bench.omega_rad_s;
+        let target = ((power_w - 40_000.0) / 160_000.0).clamp(0.0, 1.0);
+        let heat = f64::from(self.animation.manifold_heat);
+        self.animation.manifold_heat = (heat + (target - heat) * (dt / 5.0).min(1.0)) as f32;
+        self.animation.clutch_pedal = self.input.clutch.max(self.pad_input.1) as f32;
+    }
+
+    fn view_3d(&mut self, ui: &mut egui::Ui, state: &EngineState) {
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let drag = response.drag_delta();
+        if response.dragged_by(egui::PointerButton::Primary) {
+            self.camera.orbit(drag.x * 0.008, drag.y * 0.008);
+        } else if response.dragged() {
+            self.camera.pan(drag.x / rect.height(), drag.y / rect.height());
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            self.camera.zoom((-scroll * 0.0016).exp());
+        }
+        if response.double_clicked() {
+            self.camera = Camera::default();
+        }
+        scene::paint(
+            ui,
+            rect,
+            SceneFrame {
+                camera: self.camera,
+                mode: self.view_mode,
+                cut_axis: self.cut_axis,
+                cut_position: self.cut_position,
+                instances: self.model.pose(state, &self.animation),
+            },
+        );
+        draw_gauges(ui, rect, state, self.input.gear);
+    }
+
+    fn view_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in ViewMode::ALL {
+                ui.selectable_value(&mut self.view_mode, mode, label);
+            }
+            if self.view_mode == ViewMode::Cut {
+                ui.separator();
+                let along = self.cut_axis == CutAxis::Along;
+                if ui.selectable_label(along, "Ao longo").clicked() && !along {
+                    self.toggle_cut_axis();
+                }
+                if ui.selectable_label(!along, "Atravessado").clicked() && along {
+                    self.toggle_cut_axis();
+                }
+                let range = if along { -0.10..=0.10 } else { -0.30..=0.30 };
+                ui.add(egui::Slider::new(&mut self.cut_position, range).show_value(false).text("Posição do corte"));
+            }
+            ui.separator();
+            ui.label("Velocidade:");
+            for (label, scale) in [("Real", 1.0), ("1/5", 0.2), ("1/20", 0.05)] {
+                if ui.selectable_label((self.time_scale - scale).abs() < 1e-6, label).clicked() {
+                    self.time_scale = scale;
+                }
+            }
+            ui.separator();
+            ui.checkbox(&mut self.show_pv, "Diagrama P–V");
+        });
+    }
+}
+
+/// Conta-giros e avisos por cima da cena.
+fn draw_gauges(ui: &egui::Ui, rect: egui::Rect, state: &EngineState, gear: Gear) {
+    let painter = ui.painter_at(rect);
+    let rpm = state.bench.rpm();
+    let white = egui::Color32::from_gray(235);
+    let gray = egui::Color32::from_gray(150);
+    let red = egui::Color32::from_rgb(235, 60, 45);
+    let origin = rect.left_bottom() + egui::vec2(20.0, -20.0);
+    let rpm_color = if state.rev_cut { red } else { white };
+    painter.text(origin - egui::vec2(0.0, 22.0), egui::Align2::LEFT_BOTTOM, format!("{rpm:.0}"), egui::FontId::proportional(46.0), rpm_color);
+    painter.text(origin - egui::vec2(0.0, 72.0), egui::Align2::LEFT_BOTTOM, if state.rev_cut { "rpm · CORTE" } else { "rpm" }, egui::FontId::proportional(14.0), rpm_color);
+    painter.text(
+        origin + egui::vec2(150.0, -22.0),
+        egui::Align2::LEFT_BOTTOM,
+        gear.label(),
+        egui::FontId::proportional(46.0),
+        white,
+    );
+    painter.text(
+        origin + egui::vec2(200.0, -28.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("boost {:.2} bar\npedal {:.0}%", state.turbos[0].boost_gauge_bar(), state.pedal * 100.0),
+        egui::FontId::proportional(14.0),
+        gray,
+    );
+    let bar = egui::Rect::from_min_size(origin - egui::vec2(0.0, 14.0), egui::vec2(300.0, 8.0));
+    painter.rect_filled(bar, 2.0, egui::Color32::from_black_alpha(140));
+    let fraction = (rpm / 9_000.0).clamp(0.0, 1.0) as f32;
+    let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fraction, bar.height()));
+    painter.rect_filled(fill, 2.0, if rpm > 7_500.0 { red } else { egui::Color32::from_rgb(230, 190, 90) });
+    let limit = bar.left() + bar.width() * (REV_LIMIT_RPM / 9_000.0) as f32;
+    painter.vline(limit, bar.y_range(), egui::Stroke::new(2.0_f32, red));
+    painter.text(
+        rect.right_bottom() - egui::vec2(14.0, 12.0),
+        egui::Align2::RIGHT_BOTTOM,
+        "arrastar: girar · botão direito: mover · roda: zoom · V: corte · X: direção do corte · R: câmera",
+        egui::FontId::proportional(12.0),
+        gray,
+    );
 }
 
 impl eframe::App for Rb26LabApp {
@@ -113,21 +322,26 @@ impl eframe::App for Rb26LabApp {
         self.frame_ms_ema = self.frame_ms_ema * 0.92 + frame_dt * 1_000.0 * 0.08;
 
         self.read_keyboard(ctx, frame_dt);
+        let view = self.simulation.view();
+        self.read_pad(&view.state, frame_dt);
         self.simulation.set_controls(Controls {
-            input: self.input,
+            input: DriverInput {
+                throttle: self.input.throttle.max(self.pad_input.0),
+                clutch: self.input.clutch.max(self.pad_input.1),
+                ..self.input
+            },
             time_scale: self.time_scale,
             paused: self.paused,
             sound_enabled: self.sound_enabled,
         });
-        let view = self.simulation.view();
         let state = view.state;
+        self.animate(&state);
         let pv_trace = view.pv_trace;
         let graph_components = self.graph.components().len();
         let graph_ports = self.graph.ports().len();
         let graph_edges = self.graph.edges().len();
         let graph_state_slots = self.graph.state().len();
         let bench = state.bench;
-        let cylinders_visual = state.cylinders;
         let cylinder = state.cylinders[0];
         let turbos = state.turbos;
         let bank_pressure_pa = state.bank_pressure_pa;
@@ -140,9 +354,9 @@ impl eframe::App for Rb26LabApp {
         egui::SidePanel::left("controls")
             .resizable(false)
             .default_width(300.0)
-            .show(ctx, |ui| {
+            .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("RB26 Lab");
-                ui.label("E7 — áudio e visual");
+                ui.label("motor em tempo real");
                 ui.separator();
 
                 ui.label(format!("FPS: {:.0}", 1_000.0 / self.frame_ms_ema.max(0.001)));
@@ -158,7 +372,7 @@ impl eframe::App for Rb26LabApp {
                 ui.checkbox(&mut self.input.ignition_on, "Ignição ligada");
                 ui.checkbox(&mut self.paused, "Pausar física (Espaço)");
                 ui.checkbox(&mut self.sound_enabled, "Som do motor");
-                ui.add(egui::Slider::new(&mut self.time_scale, 0.05..=2.0).text("Escala de tempo"));
+                ui.add(egui::Slider::new(&mut self.time_scale, 0.02..=2.0).logarithmic(true).text("Escala de tempo"));
 
                 ui.horizontal(|ui| {
                     if ui.button("◀ Q").clicked() {
@@ -177,13 +391,20 @@ impl eframe::App for Rb26LabApp {
                 }
 
                 ui.separator();
+                ui.heading("Controle");
+                ui.label(format!("Entrada: {}", self.pad_status.input_source.unwrap_or("só teclado")));
+                ui.label(format!("Gatilhos: {}", self.pad_status.triggers));
+                ui.checkbox(&mut self.adaptive_triggers, "Gatilhos adaptativos");
+                ui.small("R2 acelera · L2 embreagem · R1/L1 marchas · círculo neutro · triângulo corte · quadrado ignição · Options pausa · analógico direito gira a câmera");
+
+                ui.separator();
                 ui.heading("Grafo RB26 (E2)");
                 ui.label(format!("Componentes: {graph_components}"));
                 ui.label(format!("Portas físicas: {graph_ports}"));
                 ui.label(format!("Conexões: {graph_edges}"));
                 ui.label(format!("Slots de estado plano: {graph_state_slots}"));
                 ui.separator();
-                ui.heading("Telemetria E7");
+                ui.heading("Telemetria");
                 ui.label(format!(
                     "Limitador ({REV_LIMIT_RPM:.0} rpm): {}",
                     if state.rev_cut {
@@ -220,272 +441,52 @@ impl eframe::App for Rb26LabApp {
                     bench.theta_rad.to_degrees()
                 ));
                 ui.separator();
-                ui.small("W/S: acelerador · C: embreagem · Q/E: marchas · N: neutro");
+                ui.small("W/S: acelerador · C: embreagem · Q/E: marchas · N: neutro · I: ignição · Espaço: pausa");
                 ui.small("O som é a vazão simulada das válvulas de escape propagada pelo escapamento. Escala de tempo 1,0 = som real; abaixo disso, câmera lenta.");
-            });
+            }));
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("RB26 em corte — seis cilindros");
-            ui.label("Cor do gás por pressão: azul frio, laranja combustão. Ordem 1-5-3-6-2-4.");
-            let engine_size = egui::vec2(ui.available_width(), 300.0);
-            let (engine_rect, _) = ui.allocate_exact_size(engine_size, egui::Sense::hover());
-            let painter = ui.painter_at(engine_rect);
-            painter.rect_filled(engine_rect, 6.0, egui::Color32::from_gray(24));
-            let cell_w = engine_rect.width() / 6.0;
-            for (i, cyl) in cylinders_visual.iter().enumerate() {
-                let cx = engine_rect.left() + cell_w * (i as f32 + 0.5);
-                let top = engine_rect.top() + 34.0;
-                let bottom = engine_rect.bottom() - 62.0;
-                let bore_w = cell_w * 0.52;
-                let cyl_rect = egui::Rect::from_min_max(
-                    egui::pos2(cx - bore_w / 2.0, top),
-                    egui::pos2(cx + bore_w / 2.0, bottom),
+        egui::TopBottomPanel::top("vista").show(ctx, |ui| self.view_controls(ui));
+        if self.show_pv {
+            egui::TopBottomPanel::bottom("pv").resizable(true).default_height(240.0).show(ctx, |ui| {
+                ui.label("Diagrama P–V do cilindro 1: pressão (bar) × volume (cm³). A área do laço é o trabalho do ciclo.");
+                let size = ui.available_size();
+                let (rect, _response) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                let plot = rect.shrink(36.0);
+                painter.rect_stroke(plot, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)));
+                let max_pressure = pv_trace.iter().map(|p| p.1).fold(10.0_f64, f64::max) * 1.1;
+                let to_pos = |volume_cm3: f64, pressure_bar: f64| {
+                    let x = plot.left() + ((volume_cm3 - 40.0) / 460.0) as f32 * plot.width();
+                    let y = plot.bottom() - (pressure_bar / max_pressure) as f32 * plot.height();
+                    egui::pos2(x.clamp(plot.left(), plot.right()), y.clamp(plot.top(), plot.bottom()))
+                };
+                let points: Vec<egui::Pos2> = pv_trace.iter().map(|&(v, p)| to_pos(v, p)).collect();
+                if points.len() > 1 {
+                    painter.add(egui::Shape::line(
+                        points,
+                        egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(255, 140, 40)),
+                    ));
+                }
+                painter.text(
+                    plot.left_bottom() + egui::vec2(4.0, 6.0),
+                    egui::Align2::LEFT_TOP,
+                    "volume →",
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::from_gray(180),
                 );
-                painter.rect_stroke(cyl_rect, 3.0, egui::Stroke::new(2.0_f32, egui::Color32::from_gray(130)));
-                let volume_cm3 = cyl.volume_m3() * 1e6;
-                let frac = ((volume_cm3 - 57.0) / 428.0).clamp(0.0, 1.0) as f32;
-                let piston_y = top + 18.0 + frac * (bottom - top - 70.0);
-                let pressure_bar = cyl.pressure_pa / 1e5;
-                let heat = (pressure_bar / 60.0).clamp(0.0, 1.0) as f32;
-                let gas_color = egui::Color32::from_rgb(
-                    (40.0 + heat * 215.0) as u8,
-                    (90.0 + heat * 60.0) as u8,
-                    (200.0 - heat * 170.0) as u8,
+                painter.text(
+                    plot.left_top() + egui::vec2(6.0, 4.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{max_pressure:.0} bar"),
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::from_gray(180),
                 );
-                painter.rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(cx - bore_w / 2.0 + 2.0, top + 2.0), egui::pos2(cx + bore_w / 2.0 - 2.0, piston_y)),
-                    2.0,
-                    gas_color,
-                );
-                painter.rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(cx - bore_w / 2.0, piston_y), egui::pos2(cx + bore_w / 2.0, piston_y + 20.0)),
-                    2.0,
-                    egui::Color32::from_gray(190),
-                );
-                let crank_center = egui::pos2(cx, bottom + 28.0);
-                let pin_angle = (cyl.cycle_angle_deg % 360.0).to_radians() as f32;
-                let pin = crank_center + egui::vec2(pin_angle.sin() * 22.0, -pin_angle.cos() * 22.0);
-                painter.line_segment([egui::pos2(cx, piston_y + 20.0), pin], egui::Stroke::new(5.0_f32, egui::Color32::from_rgb(220, 170, 60)));
-                painter.circle_stroke(crank_center, 24.0, egui::Stroke::new(3.0_f32, egui::Color32::from_gray(150)));
-                painter.circle_filled(pin, 5.0, egui::Color32::from_rgb(255, 90, 60));
-                painter.text(egui::pos2(cx, engine_rect.top() + 10.0), egui::Align2::CENTER_TOP, format!("{}", i + 1), egui::FontId::proportional(16.0), egui::Color32::WHITE);
-                painter.text(egui::pos2(cx, bottom + 48.0), egui::Align2::CENTER_TOP, format!("{pressure_bar:.0} bar"), egui::FontId::proportional(12.0), egui::Color32::from_gray(190));
-            }
-            ui.separator();
-            ui.heading("Diagrama P–V — cilindro 1");
-            ui.label("Pressão (bar) × volume (cm³). A área do laço é o trabalho do ciclo.");
-            let size = ui.available_size();
-            let (rect, _response) = ui.allocate_exact_size(size, egui::Sense::hover());
-            let painter = ui.painter_at(rect);
-            let plot = rect.shrink(36.0);
-            painter.rect_stroke(plot, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)));
-            let max_pressure = pv_trace.iter().map(|p| p.1).fold(10.0_f64, f64::max) * 1.1;
-            let to_pos = |volume_cm3: f64, pressure_bar: f64| {
-                let x = plot.left() + ((volume_cm3 - 40.0) / 460.0) as f32 * plot.width();
-                let y = plot.bottom() - (pressure_bar / max_pressure) as f32 * plot.height();
-                egui::pos2(x.clamp(plot.left(), plot.right()), y.clamp(plot.top(), plot.bottom()))
-            };
-            let points: Vec<egui::Pos2> = pv_trace.iter().map(|&(v, p)| to_pos(v, p)).collect();
-            if points.len() > 1 {
-                painter.add(egui::Shape::line(
-                    points,
-                    egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(255, 140, 40)),
-                ));
-            }
-            painter.text(
-                plot.left_bottom() + egui::vec2(4.0, 6.0),
-                egui::Align2::LEFT_TOP,
-                "volume →",
-                egui::FontId::proportional(13.0),
-                egui::Color32::from_gray(180),
-            );
-            painter.text(
-                plot.left_top() + egui::vec2(6.0, 4.0),
-                egui::Align2::LEFT_TOP,
-                format!("{max_pressure:.0} bar"),
-                egui::FontId::proportional(13.0),
-                egui::Color32::from_gray(180),
-            );
-        });
+            });
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| self.view_3d(ui, &state));
 
         ctx.request_repaint();
     }
 }
-
-#[allow(dead_code)] // volta na cena 3D da E7
-struct TriangleCallback {
-    angle: f32,
-    aspect: f32,
-}
-
-impl egui_wgpu::CallbackTrait for TriangleCallback {
-    fn prepare(
-        &self,
-        _device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
-        resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(resources) = resources.get::<TriangleResources>() {
-            resources.prepare(queue, self.angle, self.aspect);
-        }
-        Vec::new()
-    }
-
-    fn paint(
-        &self,
-        _info: egui::PaintCallbackInfo,
-        render_pass: &mut wgpu::RenderPass<'static>,
-        resources: &egui_wgpu::CallbackResources,
-    ) {
-        if let Some(resources) = resources.get::<TriangleResources>() {
-            resources.paint(render_pass);
-        }
-    }
-}
-
-#[allow(dead_code)] // volta na cena 3D da E7
-struct TriangleResources {
-    pipeline: wgpu::RenderPipeline,
-    bind_group: wgpu::BindGroup,
-    uniform_buffer: wgpu::Buffer,
-}
-
-#[allow(dead_code)]
-impl TriangleResources {
-    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rb26_lab_e0_triangle"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("rb26_lab_e0_uniforms"),
-            contents: bytemuck::cast_slice(&[0.0_f32, 0.0, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rb26_lab_e0_bind_group_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rb26_lab_e0_bind_group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rb26_lab_e0_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rb26_lab_e0_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_main",
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_main",
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        Self {
-            pipeline,
-            bind_group,
-            uniform_buffer,
-        }
-    }
-
-    fn prepare(&self, queue: &wgpu::Queue, angle: f32, aspect: f32) {
-        queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[angle, aspect, 0.0, 0.0]),
-        );
-    }
-
-    fn paint(&self, render_pass: &mut wgpu::RenderPass<'_>) {
-        render_pass.set_pipeline(&self.pipeline);
-        render_pass.set_bind_group(0, &self.bind_group, &[]);
-        render_pass.draw(0..3, 0..1);
-    }
-}
-
-const SHADER: &str = r#"
-struct Uniforms {
-    // x = ângulo, y = aspecto da área de desenho. Um vec4 ocupa exatamente os
-    // 16 bytes do buffer criado no lado Rust.
-    data: vec4<f32>,
-};
-
-@group(0) @binding(0)
-var<uniform> uniforms: Uniforms;
-
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) color: vec3<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(0.0, 0.62),
-        vec2<f32>(-0.54, -0.42),
-        vec2<f32>(0.54, -0.42),
-    );
-    var colors = array<vec3<f32>, 3>(
-        vec3<f32>(1.0, 0.18, 0.12),
-        vec3<f32>(1.0, 0.72, 0.16),
-        vec3<f32>(0.10, 0.75, 1.0),
-    );
-
-    let c = cos(uniforms.data.x);
-    let s = sin(uniforms.data.x);
-    let p = positions[index];
-    var rotated = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c);
-    rotated.x /= max(uniforms.data.y, 0.1);
-    rotated *= 0.72;
-
-    var output: VertexOutput;
-    output.position = vec4<f32>(rotated, 0.0, 1.0);
-    output.color = colors[index];
-    return output;
-}
-
-@fragment
-fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return vec4<f32>(input.color, 1.0);
-}
-"#;

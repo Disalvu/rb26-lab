@@ -17,12 +17,17 @@ Projeto: RB26 Lab, simulador físico do RB26DETT N1 (R34 GT-R V-Spec II Nür) em
 - `crates/app/src/simulation.rs` — thread da física
 - `crates/app/src/audio.rs` — saída cpal
 
+- `crates/app/src/engine_model.rs` — peças 3D e pose a partir da física; `mesh.rs` gera as malhas
+- `crates/app/src/scene.rs` / `scene.wgsl` — câmera, corte, raio-X e materiais
+- `crates/app/src/pad.rs` — XInput, DualSense por HID e gatilhos adaptativos
+
 ## Ajustar o timbre
 
 Tudo em `EngineSound::default()`: comprimentos, diâmetros e perdas de cada trecho. Mais aberto: suba o ganho (0,82) e o corte (6.500 Hz) do abafador. Mais grave: alongue `line[2]`. Confira com o exemplo `render_wav`.
 
 ## Pendências
 
+- Testar os gatilhos num DualSense real (o formato dos relatórios só foi conferido por teste automático).
 - Validar de ouvido no PC e ajustar o escape ao gosto do dono.
 - Turbo enche tarde (E8: mapas reais).
 - O acoplamento escape→cilindro ainda é só pela pressão média do banco.

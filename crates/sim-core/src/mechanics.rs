@@ -18,7 +18,7 @@ pub const CYLINDER_SPACING_M: f64 = 0.096;
 
 /// Fase de cada cilindro (graus de virabrequim), derivada da ordem de
 /// ignição 1-5-3-6-2-4 com PMS de combustão a cada 120°.
-pub const CYLINDER_PHASE_DEG: [f64; 6] = [0.0, 120.0, 240.0, 240.0, 120.0, 0.0];
+pub const CYLINDER_PHASE_DEG: [f64; 6] = [0.0, 240.0, 120.0, 120.0, 240.0, 0.0];
 
 /// Posição do pino do pistão medida do centro do virabrequim.
 pub fn piston_position_m(theta_rad: f64) -> f64 {

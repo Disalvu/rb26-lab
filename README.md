@@ -34,6 +34,8 @@ E7 implementada: visual em corte dos seis cilindros acima do diagrama P–V e so
 
 Limitador: corta injeção e faísca a 8.000 rpm e religa a 7.900 rpm. Com pedal solto, a AAC/IAC segura ~950 rpm.
 
+Vista 3D implementada: motor completo desenhado em tempo real a partir do estado da física (virabrequim, bielas, pistões, comandos, válvulas com o levantamento simulado, correia, turbos, borboletas, volante e embreagem). Três modos: fechado, cortado (ao longo ou atravessado, com posição ajustável) e raio-X. O gás no cilindro muda de cor com temperatura, pressão e queima. Cinemática, fases e levantamento são os da simulação; a forma das carcaças é aproximação visual, não desenho Nissan.
+
 Pendência conhecida: o turbo da E6 enche tarde (0,49 bar a 7.500 rpm em 4ª, contra o alvo de 0,85). Os mapas reais entram na E8.
 
 ## Ouvir sem abrir o app
@@ -51,4 +53,14 @@ cd D:\Motor
 cargo run --release -p rb26-lab
 ```
 
-Controles: `W/S` acelerador, `C` embreagem, `Q/E` marchas, `N` neutro, `Espaço` pausa.
+### Teclado
+
+`W/S` acelerador, `C` embreagem, `Q/E` marchas, `N` neutro, `I` ignição, `Espaço` pausa, `V` fechado/cortado/raio-X, `X` direção do corte, `R` recentra a câmera. Mouse: arrastar gira, botão direito move, roda aproxima.
+
+### Controle (DualSense / DS4Windows)
+
+`R2` acelerador, `L2` embreagem, `R1/L1` marchas, círculo neutro, triângulo vista, quadrado ignição, `Options` pausa, analógico direito câmera, direcional zoom.
+
+- **Entrada:** controle virtual do DS4Windows em modo Xbox 360 (XInput) ou, sem ele, o DualSense direto por USB/Bluetooth.
+- **Gatilhos adaptativos:** vão sempre direto ao DualSense físico. R2 tem peso de mola e trepida no limitador; L2 endurece até o ponto de acoplamento e trepida com a embreagem patinando.
+- **Com DS4Windows aberto:** desligue "Hide DS4 Controller" e, se usar HidHide, libere o `rb26-lab.exe`. Se o controle estiver escondido, o painel mostra "DualSense não encontrado" ou "bloqueado", e a entrada continua funcionando sem os efeitos.

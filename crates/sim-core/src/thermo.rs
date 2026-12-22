@@ -146,6 +146,11 @@ impl Cylinder {
         cylinder_volume_m3(self.crank_theta_rad())
     }
 
+    /// A mistura está queimando neste instante.
+    pub fn is_burning(&self) -> bool {
+        self.burning
+    }
+
     fn crank_theta_rad(&self) -> f64 {
         (self.cycle_angle_deg % 360.0).to_radians()
     }
@@ -324,7 +329,8 @@ impl Cylinder {
     }
 }
 
-fn valve_lift(phi_deg: f64, open_deg: f64, close_deg: f64) -> f64 {
+/// Levantamento normalizado (0..1) de uma válvula no ciclo de 720°.
+pub fn valve_lift(phi_deg: f64, open_deg: f64, close_deg: f64) -> f64 {
     if phi_deg <= open_deg || phi_deg >= close_deg {
         0.0
     } else {
