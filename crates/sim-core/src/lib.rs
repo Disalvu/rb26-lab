@@ -6,6 +6,8 @@
 //! fluidos e a combustão entram nas etapas seguintes, sem animação falsa
 //! disfarçada de física.
 
+pub mod acoustics;
+pub mod engine;
 pub mod graph;
 pub mod mechanics;
 pub mod thermo;

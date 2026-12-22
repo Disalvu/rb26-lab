@@ -1,14 +1,5 @@
-# Gravações do RB26 (híbrido físico + samples)
+# Gravações de referência
 
-Coloque aqui loops WAV de um RB26 real. O app carrega automaticamente ao abrir e costura os loops pela rotação/carga da simulação; sem arquivos, ele usa a síntese física.
+O app **não toca** estes arquivos: o som sai da simulação. Os loops `N000_on.wav` (Supra 2JZ em dinamômetro, CC0) servem para comparar o espectro do som simulado com o de um seis em linha turbo real. `exhaust_ir.wav` ficou de uma tentativa anterior.
 
-## Nomes
-
-- `1000_on.wav`, `2000_on.wav`, `3000_on.wav`, `4000_on.wav`, `5000_on.wav`, `6000_on.wav`, `7000_on.wav` — acelerando/com carga
-- `1000_off.wav`, `3000_off.wav`, `5000_off.wav` — desacelerando/sem carga (opcional)
-
-O número é a rotação aproximada da gravação. Loops de 1–3 s, WAV mono ou estéreo, 44,1/48 kHz. Quanto mais rotações cobertas, menos pitch-shift e mais real.
-
-## Fonte ideal
-
-Gravação limpa, sem música/voz, microfone perto do escapamento, rotação estável em cada faixa (dinamômetro é o ideal). Use apenas gravações próprias ou com licença que permita o uso.
+Uma gravação limpa de RB26, com licença que permita o uso, seria uma referência melhor.

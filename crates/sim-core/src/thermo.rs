@@ -15,6 +15,26 @@ const FUEL_LHV_J_KG: f64 = 44.0e6;
 const STOICH_AFR: f64 = 14.7;
 const SPARK_ADVANCE_DEG: f64 = 18.0;
 const BURN_DURATION_DEG: f64 = 45.0;
+/// Rendimento da combustão (o resto sai como perda química).
+const COMBUSTION_EFFICIENCY: f64 = 0.95;
+const EXHAUST_BACKFLOW_K: f64 = 900.0;
+
+/// Subpasso interno do gás. É a taxa do áudio: a vazão da válvula de escape
+/// calculada aqui é, amostra a amostra, a fonte do som.
+pub const GAS_RATE_HZ: f64 = 48_000.0;
+
+/// Eventos de válvula (graus após o PMS de combustão). Estimativas rotuladas
+/// para comandos de ~240° efetivos; levantamento em sen², como um came suave.
+pub const EXHAUST_OPEN_DEG: f64 = 125.0;
+pub const EXHAUST_CLOSE_DEG: f64 = 375.0;
+pub const INTAKE_OPEN_DEG: f64 = 345.0;
+pub const INTAKE_CLOSE_DEG: f64 = 595.0;
+const INTAKE_CD_AREA_M2: f64 = 0.0013;
+const EXHAUST_CD_AREA_M2: f64 = 0.0011;
+
+/// Borboleta individual de 45 mm e volume borboleta→válvula (estimativa).
+const THROTTLE_CD_AREA_M2: f64 = 0.001_27;
+const RUNNER_VOLUME_M3: f64 = 0.45e-3;
 
 /// PMS de combustão de cada cilindro (1..6) no ciclo de 720°,
 /// ordem de ignição 1-5-3-6-2-4 a cada 120°.
@@ -62,6 +82,20 @@ pub struct Cylinder {
     /// Pressão absoluta no plenum (boost pós-intercooler, E6).
     pub intake_pressure_pa: f64,
     pub intake_temp_k: f64,
+    /// Vazão pela válvula de escape (kg/s, positiva saindo): fonte do som.
+    pub exhaust_flow_kg_s: f64,
+    /// Vazão pela borboleta (kg/s): fonte do ronco de admissão.
+    pub throttle_flow_kg_s: f64,
+    /// Combustível não queimado saindo pelo escape (kg/s).
+    pub unburned_flow_kg_s: f64,
+    pub exhaust_lift: f64,
+    /// Variação deste ciclo: multiplicam a duração e o calor da queima.
+    pub burn_duration_scale: f64,
+    pub burn_heat_scale: f64,
+    burning: bool,
+    burn_progress: f64,
+    burn_fuel_kg: f64,
+    burn_initial_fraction: f64,
 }
 
 impl Default for Cylinder {
@@ -85,6 +119,16 @@ impl Default for Cylinder {
             exhaust_pressure_pa: EXHAUST_PRESSURE_PA,
             intake_pressure_pa: AMBIENT_PRESSURE_PA,
             intake_temp_k: 320.0,
+            exhaust_flow_kg_s: 0.0,
+            throttle_flow_kg_s: 0.0,
+            unburned_flow_kg_s: 0.0,
+            exhaust_lift: 0.0,
+            burn_duration_scale: 1.0,
+            burn_heat_scale: 1.0,
+            burning: false,
+            burn_progress: 0.0,
+            burn_fuel_kg: 0.0,
+            burn_initial_fraction: 0.0,
         }
     }
 }
@@ -106,129 +150,217 @@ impl Cylinder {
         (self.cycle_angle_deg % 360.0).to_radians()
     }
 
-    /// Avança um subpasso. `throttle` 0..1, `ignition_on` habilita a faísca.
+    /// Avança `dt` dividindo em subpassos na taxa do gás. `throttle` 0..1;
+    /// `ignition_on` habilita injeção e faísca juntas.
     pub fn step(&mut self, omega_rad_s: f64, throttle: f64, ignition_on: bool, dt: f64) {
-        let dphi_deg = omega_rad_s.to_degrees() * dt;
+        let substeps = (dt * GAS_RATE_HZ - 1e-6).ceil().max(1.0) as usize;
+        let sub_dt = dt / substeps as f64;
+        for _ in 0..substeps {
+            self.substep(omega_rad_s, throttle, ignition_on, ignition_on, sub_dt);
+        }
+    }
+
+    /// Um subpasso de gás. Injeção e faísca são separadas porque o corte de
+    /// desaceleração tira só o combustível, e o limitador tira os dois.
+    pub fn substep(
+        &mut self,
+        omega_rad_s: f64,
+        throttle: f64,
+        fuel_on: bool,
+        spark_on: bool,
+        dt: f64,
+    ) {
         let old_phi = self.cycle_angle_deg;
         let old_volume = self.volume_m3();
-        self.cycle_angle_deg = (self.cycle_angle_deg + dphi_deg) % 720.0;
-        if self.cycle_angle_deg < old_phi {
+        self.cycle_angle_deg = (old_phi + omega_rad_s.to_degrees() * dt) % 720.0;
+        let phi = self.cycle_angle_deg;
+        if phi < old_phi {
             self.last_imep_pa = self.cycle_work_j / DISPLACED_VOLUME_M3;
             self.cycle_work_j = 0.0;
             self.peak_pressure_pa = self.pressure_pa;
         }
-        let phi = self.cycle_angle_deg;
-        if old_phi < 350.0 && phi >= 350.0 {
-            // Nova admissão: resíduo queimado pequeno, combustível zerado.
-            self.burned_fraction = 0.05;
-            self.fuel_mass_kg = 0.0;
-        }
         let volume = self.volume_m3();
         let d_volume = volume - old_volume;
 
-        // Corredor pós-borboleta: pressão relaxa para o alvo da borboleta.
-        let full_open_pa = self.intake_pressure_pa * 0.96;
-        let runner_target = 35_000.0 + throttle.clamp(0.0, 1.0) * (full_open_pa - 35_000.0);
-        self.runner_pressure_pa += (runner_target - self.runner_pressure_pa) * (dt / 0.02).min(1.0);
+        // Borboleta: orifício compressível alimentando o corredor. É o
+        // estrangulamento sônico aqui que limita o ar com a rotação — sem
+        // ele, qualquer fresta de acelerador leva o motor ao corte.
+        let plate_angle = throttle.clamp(0.0, 1.0) * 85.0_f64.to_radians();
+        let runner_gas_k = GAS_CONSTANT * self.intake_temp_k;
+        let throttle_flow = limited_orifice_flow(
+            self.intake_pressure_pa,
+            self.intake_temp_k,
+            self.runner_pressure_pa,
+            self.intake_temp_k,
+            THROTTLE_CD_AREA_M2 * (1.0 - plate_angle.cos()),
+            RUNNER_VOLUME_M3,
+            dt,
+        );
+        self.throttle_flow_kg_s = throttle_flow;
 
-        // Fluxos pelas válvulas (levantamento senoidal simplificado).
-        let intake_lift = valve_lift(phi, 350.0, 550.0);
-        let exhaust_lift = valve_lift(phi, 170.0, 370.0);
         let mut dm = 0.0;
         let mut enthalpy_flow_j = 0.0;
+        let mut intake_flow = 0.0;
+        let intake_lift = valve_lift(phi, INTAKE_OPEN_DEG, INTAKE_CLOSE_DEG);
         if intake_lift > 0.0 {
-            let flow = orifice_flow(self.runner_pressure_pa, self.pressure_pa, self.intake_temp_k, intake_lift, 0.0013) * dt;
+            intake_flow = limited_orifice_flow(
+                self.runner_pressure_pa,
+                self.intake_temp_k,
+                self.pressure_pa,
+                self.temperature_k,
+                INTAKE_CD_AREA_M2 * intake_lift,
+                volume.min(RUNNER_VOLUME_M3),
+                dt,
+            );
+            let flow = intake_flow * dt;
             dm += flow;
-            let t_upwind = if flow >= 0.0 { self.intake_temp_k } else { self.temperature_k };
-            enthalpy_flow_j += flow * cp_j_kg_k(t_upwind, 0.0) * t_upwind;
-            if flow > 0.0 {
-                // Combustível proporcional ao ar admitido (λ=1 na E4).
-                self.fuel_mass_kg += flow / STOICH_AFR;
-                self.burned_fraction *= self.mass_kg / (self.mass_kg + flow).max(1e-12);
+            if flow >= 0.0 {
+                enthalpy_flow_j += flow * cp_j_kg_k(self.intake_temp_k, 0.0) * self.intake_temp_k;
+                if fuel_on {
+                    self.fuel_mass_kg += flow / STOICH_AFR;
+                }
+                self.burned_fraction *= self.mass_kg / (self.mass_kg + flow);
             } else {
-                // Refluxo pela admissão leva mistura junto: sem isso o
-                // combustível acumula e o torque fica irreal.
-                self.fuel_mass_kg = (self.fuel_mass_kg + flow / STOICH_AFR).max(0.0);
+                enthalpy_flow_j += flow
+                    * cp_j_kg_k(self.temperature_k, self.burned_fraction)
+                    * self.temperature_k;
+                self.fuel_mass_kg *= (1.0 + flow / self.mass_kg).max(0.0);
             }
         }
-        if exhaust_lift > 0.0 {
-            let flow = orifice_flow(self.exhaust_pressure_pa, self.pressure_pa, 700.0, exhaust_lift, 0.0013) * dt;
-            // flow>0 significaria refluxo do escape; o normal é sair (flow<0
-            // na convenção orifice_flow(montante=escape)).
-            dm += flow;
-            enthalpy_flow_j += flow * cp_j_kg_k(self.temperature_k, self.burned_fraction) * self.temperature_k;
+        self.runner_pressure_pa = (self.runner_pressure_pa
+            + (throttle_flow - intake_flow) * runner_gas_k / RUNNER_VOLUME_M3 * dt)
+            .clamp(5_000.0, 400_000.0);
+
+        self.exhaust_flow_kg_s = 0.0;
+        self.unburned_flow_kg_s = 0.0;
+        self.exhaust_lift = valve_lift(phi, EXHAUST_OPEN_DEG, EXHAUST_CLOSE_DEG);
+        if self.exhaust_lift > 0.0 {
+            let out = limited_orifice_flow(
+                self.pressure_pa,
+                self.temperature_k,
+                self.exhaust_pressure_pa,
+                EXHAUST_BACKFLOW_K,
+                EXHAUST_CD_AREA_M2 * self.exhaust_lift,
+                volume,
+                dt,
+            );
+            self.exhaust_flow_kg_s = out;
+            let flow = out * dt;
+            dm -= flow;
+            if flow >= 0.0 {
+                enthalpy_flow_j -= flow
+                    * cp_j_kg_k(self.temperature_k, self.burned_fraction)
+                    * self.temperature_k;
+                let lost_fuel = self.fuel_mass_kg * (flow / self.mass_kg).min(1.0);
+                self.fuel_mass_kg -= lost_fuel;
+                self.unburned_flow_kg_s = lost_fuel / dt;
+            } else {
+                enthalpy_flow_j -= flow * cp_j_kg_k(EXHAUST_BACKFLOW_K, 1.0) * EXHAUST_BACKFLOW_K;
+                let incoming = -flow;
+                self.burned_fraction = (self.burned_fraction * self.mass_kg + incoming)
+                    / (self.mass_kg + incoming);
+            }
         }
 
-        // Combustão de Wiebe a partir da faísca (720-15=705°).
-        let since_spark = (phi - (720.0 - SPARK_ADVANCE_DEG)).rem_euclid(720.0);
-        let new_burned = if ignition_on && since_spark < 180.0 {
-            wiebe_burned_fraction(since_spark)
-        } else if phi > 180.0 && phi < 350.0 {
-            1.0
-        } else {
-            self.burned_fraction
-        };
-        let d_burned = (new_burned - self.burned_fraction).max(0.0);
-        let heat_release_j = if ignition_on {
-            d_burned * self.fuel_mass_kg * FUEL_LHV_J_KG * 0.95
-        } else {
-            0.0
-        };
-        self.burned_fraction = new_burned.max(self.burned_fraction);
-        if phi > 180.0 && phi < 350.0 {
-            self.fuel_mass_kg = 0.0;
+        // A faísca é decidida uma vez por ciclo, ao cruzar o ponto. Queima
+        // iniciada termina; religar a ignição não queima carga fora de hora.
+        let spark_deg = 720.0 - SPARK_ADVANCE_DEG;
+        if old_phi < spark_deg && (phi >= spark_deg || phi < old_phi) {
+            self.burning = spark_on && self.fuel_mass_kg > 1e-7;
+            self.burn_progress = 0.0;
+            self.burn_fuel_kg = self.fuel_mass_kg;
+            self.burn_initial_fraction = self.burned_fraction;
+        }
+        let mut heat_release_j = 0.0;
+        if self.burning {
+            let since_spark = (phi - spark_deg).rem_euclid(720.0);
+            let progress = wiebe_burned_fraction(since_spark / self.burn_duration_scale);
+            heat_release_j = (progress - self.burn_progress).max(0.0)
+                * self.burn_fuel_kg
+                * FUEL_LHV_J_KG
+                * COMBUSTION_EFFICIENCY
+                * self.burn_heat_scale;
+            self.burn_progress = progress;
+            self.fuel_mass_kg = self.burn_fuel_kg * (1.0 - progress);
+            self.burned_fraction =
+                self.burn_initial_fraction + (1.0 - self.burn_initial_fraction) * progress;
+            if since_spark > 130.0 {
+                self.burning = false;
+                self.fuel_mass_kg = 0.0;
+                self.burned_fraction = 1.0;
+            }
         }
 
         // Perda de calor estilo Woschni (coeficiente simplificado).
         let rpm = omega_rad_s * 60.0 / std::f64::consts::TAU;
         let h = 70.0
             * (self.pressure_pa / 100_000.0).powf(0.8)
-            * (300.0 / self.temperature_k.max(300.0)).powf(0.5)
+            * (300.0 / self.temperature_k.max(300.0)).sqrt()
             * (rpm.max(100.0) / 3_000.0).powf(0.8);
         let wall_area = 2.0 * PISTON_AREA_M2 + std::f64::consts::PI * BORE_M * STROKE_M * 0.5;
         let heat_loss_j = h * wall_area * (self.temperature_k - 450.0).max(0.0) * dt;
 
         // Primeira lei: dU = -P·dV + Q_comb - Q_parede + entalpia dos fluxos.
-        let boundary_work_j = self.pressure_pa * d_volume;
+        // P no meio do passo (γ/2 ≈ 0,66): usar P do início criaria trabalho
+        // falso proporcional à rotação.
+        let mid_pressure = self.pressure_pa * (1.0 - 0.66 * d_volume / volume);
+        let boundary_work_j = mid_pressure * d_volume;
         self.cycle_work_j += boundary_work_j;
-        self.internal_energy_j += -boundary_work_j + heat_release_j - heat_loss_j + enthalpy_flow_j;
+        self.internal_energy_j +=
+            -boundary_work_j + heat_release_j - heat_loss_j + enthalpy_flow_j;
         self.mass_kg = (self.mass_kg + dm).max(1e-6);
 
         // Estado a partir de U, m, V com cp(T) iterado uma vez.
         let cv = cp_j_kg_k(self.temperature_k, self.burned_fraction) - GAS_CONSTANT;
         self.temperature_k = (self.internal_energy_j / (self.mass_kg * cv)).clamp(250.0, 3_200.0);
+        self.internal_energy_j = self.mass_kg * cv * self.temperature_k;
         self.pressure_pa = self.mass_kg * GAS_CONSTANT * self.temperature_k / volume;
         self.peak_pressure_pa = self.peak_pressure_pa.max(self.pressure_pa);
 
         // Torque generalizado do gás sobre o virabrequim.
-        let theta = self.crank_theta_rad();
-        self.gas_torque_nm =
-            -(self.pressure_pa - AMBIENT_PRESSURE_PA) * PISTON_AREA_M2 * piston_dx_dtheta(theta);
+        self.gas_torque_nm = -(self.pressure_pa - AMBIENT_PRESSURE_PA)
+            * PISTON_AREA_M2
+            * piston_dx_dtheta(self.crank_theta_rad());
     }
 }
 
 fn valve_lift(phi_deg: f64, open_deg: f64, close_deg: f64) -> f64 {
-    if phi_deg < open_deg || phi_deg > close_deg {
+    if phi_deg <= open_deg || phi_deg >= close_deg {
         0.0
     } else {
-        ((phi_deg - open_deg) / (close_deg - open_deg) * std::f64::consts::PI).sin()
+        ((phi_deg - open_deg) / (close_deg - open_deg) * std::f64::consts::PI)
+            .sin()
+            .powi(2)
     }
 }
 
-/// Vazão mássica por orifício regularizada perto de ΔP=0 (kg/s, positivo
-/// do montante para o cilindro).
-fn orifice_flow(
-    upstream_pa: f64,
-    cylinder_pa: f64,
-    upstream_temp_k: f64,
-    lift: f64,
-    max_cd_area_m2: f64,
+/// Vazão mássica compressível com estrangulamento sônico (kg/s, positiva de
+/// A para B). A curva subsônica usa a elipse de Stodola. O limite final
+/// impede que um subpasso ultrapasse o equilíbrio de pressão, que é onde o
+/// orifício explícito oscilaria (e viraria chiado no som).
+fn limited_orifice_flow(
+    a_pa: f64,
+    a_temp_k: f64,
+    b_pa: f64,
+    b_temp_k: f64,
+    cd_area_m2: f64,
+    smaller_volume_m3: f64,
+    dt: f64,
 ) -> f64 {
-    let cd_area = max_cd_area_m2 * lift; // m² efetivos, estimativa da E4
-    let dp = upstream_pa - cylinder_pa;
-    let rho = upstream_pa / (GAS_CONSTANT * upstream_temp_k);
-    let regularized = dp / (dp.abs() + 500.0).sqrt();
-    cd_area * (2.0 * rho).sqrt() * regularized
+    const CRITICAL_RATIO: f64 = 0.54;
+    const CHOKED_COEFFICIENT: f64 = 0.68;
+    let (up_pa, up_temp_k, down_pa, sign) = if a_pa >= b_pa {
+        (a_pa, a_temp_k, b_pa, 1.0)
+    } else {
+        (b_pa, b_temp_k, a_pa, -1.0)
+    };
+    let x = ((down_pa / up_pa - CRITICAL_RATIO) / (1.0 - CRITICAL_RATIO)).clamp(0.0, 1.0);
+    let flow = cd_area_m2 * up_pa / (GAS_CONSTANT * up_temp_k).sqrt()
+        * CHOKED_COEFFICIENT
+        * (1.0 - x * x).sqrt();
+    let equalizing =
+        0.35 * (up_pa - down_pa) * smaller_volume_m3 / (GAS_CONSTANT * up_temp_k * dt);
+    sign * flow.min(equalizing)
 }
 
 #[cfg(test)]

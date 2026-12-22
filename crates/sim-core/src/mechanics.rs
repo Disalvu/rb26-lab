@@ -133,9 +133,12 @@ impl MechanicalBench {
             0.0
         };
         let total_drive_nm = self.drive_torque_nm + self.gas_torque_nm;
-        // Atrito: Coulomb suave + viscoso, sempre contra o movimento.
-        self.friction_torque_nm =
-            6.0 * (self.omega_rad_s / 5.0).tanh() + 0.012 * self.omega_rad_s;
+        // Atrito: Coulomb suave + viscoso + arrasto, contra o movimento.
+        // Estimativa rotulada: FMEP de ~0,6 bar na lenta a ~2,4 bar a
+        // 8.000 rpm, faixa típica de um seis em linha deste porte.
+        self.friction_torque_nm = 10.0 * (self.omega_rad_s / 5.0).tanh()
+            + 0.02 * self.omega_rad_s
+            + 3.0e-5 * self.omega_rad_s * self.omega_rad_s;
 
         let j = variable_inertia(self.theta_rad);
         let dj = variable_inertia_derivative(self.theta_rad);

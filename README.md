@@ -30,7 +30,17 @@ E5 implementada e validada rodando no PC em 2026-12-22 (18 testes passando): sei
 
 E6 implementada e validada rodando no PC em 2026-12-22 (boost de 0,53 bar a 46% de acelerador, eixos a ~107 mil rpm, pico de 60,9 bar): dois turbos em paralelo (um por banco) com inércia de eixo e lag, compressor por razão de pressão, wastegates limitando o boost alvo de 0,85 bar (estimativa a confirmar), BOVs de recirculação ao fechar a borboleta, intercooler removendo ~72% do aquecimento da compressão, boost acoplado à admissão dos seis cilindros e contrapressão de escape crescente com o boost. Mapas reais de compressor/turbina entram na calibração da E8.
 
-E7 implementada: visual em corte dos seis cilindros (pistões, bielas, pinos do virabrequim e cor do gás por pressão) acima do diagrama P–V, e áudio sintetizado via cpal a partir da frequência de ignição (3 pulsos por volta), com harmônicos, assobio dos turbos e ruído da BOV; o tom acompanha a escala de tempo.
+E7 implementada: visual em corte dos seis cilindros acima do diagrama P–V e som nascido da física. A vazão de cada válvula de escape é calculada a 48 kHz pelo cilindro termodinâmico e percorre guias de onda com a topologia do carro (seis primários, dois coletores, duas turbinas, downpipes, ressonador, abafador e ponteira). Não há gravação nem oscilador no som do escape. A física roda em thread própria, cadenciada pela placa de som. Geometria do escape, atrito e volume dos corredores são estimativas rotuladas no código.
+
+Limitador: corta injeção e faísca a 8.000 rpm e religa a 7.900 rpm. Com pedal solto, a AAC/IAC segura ~950 rpm.
+
+Pendência conhecida: o turbo da E6 enche tarde (0,49 bar a 7.500 rpm em 4ª, contra o alvo de 0,85). Os mapas reais entram na E8.
+
+## Ouvir sem abrir o app
+
+```powershell
+cargo run --release -p sim-core --example render_wav -- rb26.wav
+```
 
 ## Como rodar
 

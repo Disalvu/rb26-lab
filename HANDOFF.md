@@ -1,31 +1,28 @@
-# Handoff — arrumar o áudio e o limitador
+# Handoff — áudio e limitador
 
-Projeto: RB26 Lab, simulador físico do RB26DETT N1 (R34 GT-R V-Spec II Nür) em Rust (eframe/egui/wgpu/cpal/hound). Etapas E0–E6 validadas; E7 (áudio+visual) com problema.
+Projeto: RB26 Lab, simulador físico do RB26DETT N1 (R34 GT-R V-Spec II Nür) em Rust.
 
-## Problemas relatados pelo dono
+## O que foi corrigido
 
-1. Som horrível em todas as tentativas: oscilador/harmônicos (videogame), pulsos+ressonadores, loops de Supra 2JZ CC0 costurados por rpm ("helicóptero"), convolução esparsa com IR do Engine Simulator (minimal_muffling_01.wav em assets/sounds/exhaust_ir.wav).
-2. Motor acelera "infinitamente" em neutro; limitador de 8.000 rpm foi adicionado (corte de ignição em crates/app/src/main.rs advance_physics + heat_release zerado sem ignição em thermo.rs), mas o dono ainda relatou giro infinito antes da última correção — confirmar.
-
-## O que o dono quer
-
-- Som que nasça da física simulada (pulsos de abertura de válvula de escape na ordem 1-5-3-6-2-4, força por carga/boost/torque do gás), não oscilador eletrônico.
-- Fidelidade máxima possível; aceitou híbrido com gravações reais.
-- Limitador de giro funcional a ~8.000 rpm.
+1. **Giro infinito em neutro.** A causa não era só o limitador: com o pedal solto, o motor subia sozinho até o corte. A pressão pós-borboleta não dependia da rotação e o atrito estava baixo. Agora a borboleta é um orifício compressível com estrangulamento sônico, e a AAC/IAC é um controle PI.
+2. **Limitador.** Corta a 8.000 rpm e religa a 7.900 (`engine.rs`). A faísca é decidida uma vez por ciclo; antes, religar a ignição queimava a carga inteira fora de hora.
+3. **BOV.** Nunca abria pelo teclado (exigia queda de 30% do pedal em 0,25 ms). Agora abre por vácuo pós-borboleta.
+4. **Som.** Refeito: vazão das válvulas a 48 kHz → guias de onda do escape (`acoustics.rs`). Loops e IR não são mais usados pelo app.
 
 ## Arquivos-chave
 
-- crates/app/src/main.rs — áudio (start_audio, load_engine_samples, load_exhaust_ir), UI, loop físico
-- crates/sim-core/src/thermo.rs — cilindro 0D Wiebe/Woschni
-- crates/sim-core/src/mechanics.rs — bancada, embreagem, caixa, dinamômetro
-- crates/sim-core/src/turbo.rs — turbos/wastegate/BOV
-- docs/AMBIENTE.md, docs/FISICA.md, docs/REVISAO.md — arquitetura e física
-- assets/sounds/ — loops CC0 de Supra (2JZ) + exhaust_ir.wav (Engine Simulator, MIT) + CREDITOS.md
+- `crates/sim-core/src/engine.rs` — motor completo, limitador, marcha lenta e testes
+- `crates/sim-core/src/acoustics.rs` — escape, admissão, turbo, BOV e ouvinte
+- `crates/sim-core/src/thermo.rs` — cilindro 0D a 48 kHz
+- `crates/app/src/simulation.rs` — thread da física
+- `crates/app/src/audio.rs` — saída cpal
 
-## Rodar
+## Ajustar o timbre
 
-```powershell
-cd D:\Motor; & "$env:USERPROFILE\.cargo\bin\cargo.exe" test -p sim-core; & "$env:USERPROFILE\.cargo\bin\cargo.exe" run --release -p rb26-lab
-```
+Tudo em `EngineSound::default()`: comprimentos, diâmetros e perdas de cada trecho. Mais aberto: suba o ganho (0,82) e o corte (6.500 Hz) do abafador. Mais grave: alongue `line[2]`. Confira com o exemplo `render_wav`.
 
-Escala de tempo 1,0 para ouvir; W/S acelerador, Q/E marchas, C embreagem, N neutro.
+## Pendências
+
+- Validar de ouvido no PC e ajustar o escape ao gosto do dono.
+- Turbo enche tarde (E8: mapas reais).
+- O acoplamento escape→cilindro ainda é só pela pressão média do banco.
